@@ -1,8 +1,9 @@
-// SWQMS - SKETCH PENGIRIM FINAL (ESP32) - tanpa TDS
-// Sensor: pH (PH-4502C), suhu DS18B20, flow YF-S201, INA219, LoRa SX1278
+// SWQMS - SKETCH PENGIRIM (ESP32) - DENGAN TDS (sementara, modul TDS menunggu pengganti)
+// Sensor: pH (PH-4502C), TDS analog, suhu DS18B20, flow YF-S201, INA219, LoRa SX1278
 // Library: LoRa (Sandeep Mistry), Adafruit INA219, OneWire, DallasTemperature
 //
 // WIRING:
+//   TDS  A -> GPIO33        (+ -> 5V, - -> GND)
 //   pH   Po -> GPIO34       (V+ -> 5V, G -> GND)
 //   Suhu DAT -> GPIO32      (VCC 3.3V, GND, resistor 4.7k antara DAT dan 3.3V)
 //   Flow kuning -> pembagi 10k/20k -> GPIO25  (merah 5V, hitam GND)
@@ -19,6 +20,7 @@
 // ---------- PIN ----------
 #define PIN_PH    34
 #define PIN_TEMP  32
+#define PIN_TDS   33
 #define PIN_FLOW  25
 #define I2C_SDA   21
 #define I2C_SCL   22
@@ -61,15 +63,36 @@ float medianMv(int pin, int n = 15) {
   return a[n / 2];
 }
 
+// median pembacaan mentah ADC (cara yang sama dengan program tes TDS yang sudah terbukti jalan)
+int medianRaw(int pin, int n = 30) {
+  int a[40];
+  if (n > 40) n = 40;
+  for (int i = 0; i < n; i++) { a[i] = analogRead(pin); delay(10); }
+  for (int i = 0; i < n - 1; i++)
+    for (int j = 0; j < n - i - 1; j++)
+      if (a[j] > a[j + 1]) { int t = a[j]; a[j] = a[j + 1]; a[j + 1] = t; }
+  return a[n / 2];
+}
+
+// TDS (ppm): sama dengan tds_test_33.ino, ditambah kompensasi suhu dari DS18B20 (suhu tak terbaca -> 25 C)
+float readTds(float suhuC, bool suhuOk) {
+  int raw  = medianRaw(PIN_TDS, 30);
+  float v  = raw * 3.3f / 4095.0f;
+  float t  = suhuOk ? suhuC : 25.0f;
+  float vc = v / (1.0f + 0.02f * (t - 25.0f));
+  float tds = (133.42f * vc * vc * vc - 255.86f * vc * vc + 857.39f * vc) * 0.5f;
+  return tds < 0 ? 0 : tds;
+}
+
 float readPh() {
   float v = medianMv(PIN_PH) / 1000.0f;
   return 7.0f + (PH7_V - v) / PH_SLOPE;
 }
 
-// Status mutu (Tabel 3.4, tanpa TDS): 0 = baik, 1 = perhatian, 2 = tidak layak
-int statusMutu(float ph, float suhu, bool suhuOk) {
-  bool tidakLayak = (ph < 6.0 || ph > 9.0) || (suhuOk && (suhu > 35 || suhu < 5));
-  bool perhatian  = (ph < 6.5 || ph > 8.5) || (suhuOk && (suhu > 30 || suhu < 10));
+// Status mutu (Tabel 3.4): 0 = baik, 1 = perhatian, 2 = tidak layak
+int statusMutu(float tds, float ph, float suhu, bool suhuOk) {
+  bool tidakLayak = (tds > 1000) || (ph < 6.0 || ph > 9.0) || (suhuOk && (suhu > 35 || suhu < 5));
+  bool perhatian  = (tds > 500) || (ph < 6.5 || ph > 8.5) || (suhuOk && (suhu > 30 || suhu < 10));
   if (tidakLayak) return 2;
   if (perhatian)  return 1;
   return 0;
@@ -77,7 +100,7 @@ int statusMutu(float ph, float suhu, bool suhuOk) {
 
 // Interval transmisi adaptif (Tabel 3.6)
 unsigned long intervalMs(int status) {
-  if (status == 2) return 15000;
+  if (status == 2) return 20000;
   if (status == 1) return 30000;
   return 60000;
 }
@@ -89,6 +112,7 @@ void setup() {
 
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_PH, ADC_11db);
+  analogSetPinAttenuation(PIN_TDS, ADC_11db);
 
   pinMode(PIN_FLOW, INPUT);
   attachInterrupt(digitalPinToInterrupt(PIN_FLOW), onPulse, RISING);
@@ -132,6 +156,9 @@ void loop() {
   bool suhuOk = (suhu != DEVICE_DISCONNECTED_C);
   if (!suhuOk) suhu = -127.0f;
 
+  // TDS (setelah suhu, untuk kompensasi)
+  float tds = readTds(suhu, suhuOk);
+
   // pH
   float ph = readPh();
 
@@ -139,19 +166,19 @@ void loop() {
   float busV = inaOk ? ina.getBusVoltage_V() : 0;
   float mA   = inaOk ? ina.getCurrent_mA()   : 0;
 
-  int st = statusMutu(ph, suhu, suhuOk);
+  int st = statusMutu(tds, ph, suhu, suhuOk);
   const char* stTxt = st == 0 ? "BAIK" : (st == 1 ? "PERHATIAN" : "TIDAK LAYAK");
 
-  Serial.printf("pH=%.2f | Suhu=%.2f C%s | Flow=%.2f L/min (total %.2f L) | INA=%.2fV %.1fmA | %s\n",
-                ph, suhu, suhuOk ? "" : " (TIDAK TERBACA)", flowLmin, totalLiter, busV, mA, stTxt);
+  Serial.printf("TDS=%.0f ppm | pH=%.2f | Suhu=%.2f C%s | Flow=%.2f L/min (total %.2f L) | INA=%.2fV %.1fmA | %s\n",
+                tds, ph, suhu, suhuOk ? "" : " (TIDAK TERBACA)", flowLmin, totalLiter, busV, mA, stTxt);
 
   // kirim LoRa sesuai interval adaptif
   if (now - lastTx >= intervalMs(st)) {
     lastTx = now;
     LoRa.beginPacket();
-    // Format 9 kolom: ID,seq,pH,suhu,flow,total,busV,mA,status
-    LoRa.printf("%s,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%d",
-                NODE_ID, seq++, ph, suhu, flowLmin, totalLiter, busV, mA, st);
+    // Format 10 kolom: ID,seq,tds,pH,suhu,flow,total,busV,mA,status
+    LoRa.printf("%s,%u,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%d",
+                NODE_ID, seq++, tds, ph, suhu, flowLmin, totalLiter, busV, mA, st);
     LoRa.endPacket();
     Serial.println(">> paket LoRa terkirim");
   }
