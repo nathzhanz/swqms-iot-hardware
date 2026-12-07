@@ -8,7 +8,8 @@
 
 // ===================== WIFI & THINGSPEAK =====================
 // ISI 3 BARIS INI (tanda kutip jangan dihapus). Jangan upload file ini ke GitHub atau kirim ke orang lain setelah diisi.
-#include "secrets.h"   // WIFI_SSID, WIFI_PASS, TS_WRITE_KEY (salin dari secrets_example.h)
+// Kredensial ada di secrets.h (tidak ikut repositori). Salin dari secrets_example.h
+#include "secrets.h"
 
 // ===================== PIN LORA =====================
 #define LORA_SCK  18
