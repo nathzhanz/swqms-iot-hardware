@@ -1,4 +1,4 @@
-// SWQMS - SKETCH PENGIRIM (ESP32) - DENGAN TDS (sementara, modul TDS menunggu pengganti)
+// SWQMS - SKETCH PENGIRIM FINAL (ESP32) - DENGAN KALIBRASI pH LEWAT SERIAL MONITOR
 // Sensor: pH (PH-4502C), TDS analog, suhu DS18B20, flow YF-S201, INA219, LoRa SX1278
 // Library: LoRa (Sandeep Mistry), Adafruit INA219, OneWire, DallasTemperature
 //
@@ -9,6 +9,12 @@
 //   Flow kuning -> pembagi 10k/20k -> GPIO25  (merah 5V, hitam GND)
 //   INA219 SDA -> GPIO21, SCL -> GPIO22       (VCC 3.3V)
 //   LoRa SCK 18, MISO 19, MOSI 23, NSS 5, RST 27, DIO0 26   (VCC 3.3V saja)
+//
+// KALIBRASI pH (tanpa upload ulang). Buka Serial Monitor 115200, pengaturan "Newline" atau "No line ending".
+//   7 = catat titik buffer pH 6,86   (celup probe, tunggu stabil, ketik 7, Enter)
+//   4 = catat titik buffer pH 4,00   (bilas probe, celup, tunggu stabil, ketik 4, Enter)
+//   s = hitung dan SIMPAN ke memori ESP32 (tetap ada walau dimatikan)
+//   p = lihat nilai kalibrasi | r = kembali ke nilai awal | h = bantuan
 
 #include <SPI.h>
 #include <LoRa.h>
@@ -16,6 +22,7 @@
 #include <Adafruit_INA219.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <Preferences.h>
 
 // ---------- PIN ----------
 #define PIN_PH    34
@@ -35,14 +42,17 @@
 #define NODE_ID   "SWQMS1"
 
 // ---------- KALIBRASI ----------
-const float PH7_V    = 1.42;       // tegangan Po di buffer pH 7 (hasil kalibrasi)
-const float PH_SLOPE = 0.18;       // volt per 1 pH (kalibrasi lagi dengan buffer pH 4 bila perlu)
+const float PH7_V_DEF    = 1.42;   // nilai awal: tegangan Po di pH 7 (dipakai bila belum pernah dikalibrasi)
+const float PH_SLOPE_DEF = 0.18;   // nilai awal: volt per 1 pH
 const float FLOW_CAL = 7.5;        // YF-S201: Hz = 7.5 * L/min
 
 // ---------- GLOBAL ----------
 OneWire oneWire(PIN_TEMP);
 DallasTemperature ds(&oneWire);
 Adafruit_INA219 ina;
+Preferences prefs;
+float ph7V = PH7_V_DEF, phSlope = PH_SLOPE_DEF;   // nilai yang dipakai (dibaca dari memori bila ada)
+float calV686 = NAN, calV400 = NAN;                // titik kalibrasi sementara
 bool inaOk = false;
 
 volatile unsigned long pulses = 0;
@@ -86,7 +96,77 @@ float readTds(float suhuC, bool suhuOk) {
 
 float readPh() {
   float v = medianMv(PIN_PH) / 1000.0f;
-  return 7.0f + (PH7_V - v) / PH_SLOPE;
+  return 7.0f + (ph7V - v) / phSlope;
+}
+
+// ---------- KALIBRASI pH LEWAT SERIAL ----------
+// rata-rata 20 pembacaan tegangan pH; true bila stabil (selisih < 8 mV)
+bool ukurTegangan(float &avg, float &spreadMv) {
+  const int M = 20;
+  float s = 0, mn = 1e9f, mx = -1e9f;
+  for (int i = 0; i < M; i++) {
+    float v = medianMv(PIN_PH) / 1000.0f;
+    s += v;
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  avg = s / M;
+  spreadMv = (mx - mn) * 1000.0f;
+  return spreadMv < 8.0f;
+}
+
+void bantuanKalibrasi() {
+  Serial.println(F("--- KALIBRASI pH (ketik huruf lalu Enter) ---"));
+  Serial.println(F("7 = catat titik buffer pH 6,86 | 4 = catat titik buffer pH 4,00"));
+  Serial.println(F("s = hitung dan simpan | p = lihat nilai | r = kembali ke nilai awal | h = bantuan"));
+}
+
+void cetakNilai() {
+  Serial.printf("[KAL] PH7_V=%.4f V | PH_SLOPE=%.4f V/pH\n", ph7V, phSlope);
+  if (isnan(calV686)) Serial.println(F("[KAL] titik pH 6,86: belum dicatat"));
+  else Serial.printf("[KAL] titik pH 6,86: %.4f V\n", calV686);
+  if (isnan(calV400)) Serial.println(F("[KAL] titik pH 4,00: belum dicatat"));
+  else Serial.printf("[KAL] titik pH 4,00: %.4f V\n", calV400);
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r' || c == '\n' || c == ' ') continue;
+    if (c == '7' || c == '4') {
+      float avg, sp;
+      bool ok = ukurTegangan(avg, sp);
+      Serial.printf("[KAL] tegangan rata2 = %.4f V (selisih %.1f mV)\n", avg, sp);
+      if (!ok) { Serial.println(F("[KAL] BELUM STABIL: tunggu 1-2 menit lagi, lalu ketik lagi")); continue; }
+      if (c == '7') calV686 = avg; else calV400 = avg;
+      Serial.printf("[KAL] titik pH %s dicatat: %.4f V\n", c == '7' ? "6,86" : "4,00", avg);
+    } else if (c == 's') {
+      if (isnan(calV686) || isnan(calV400)) {
+        Serial.println(F("[KAL] catat dulu dua titik: ketik 7 (buffer 6,86) dan 4 (buffer 4,00)"));
+      } else {
+        float slope = (calV400 - calV686) / (6.86f - 4.00f);
+        if (slope < 0.05f || slope > 0.30f) {
+          Serial.printf("[KAL] GAGAL: slope %.4f V/pH di luar 0,05-0,30. Periksa buffer, bilas probe, ulangi dari awal.\n", slope);
+        } else {
+          phSlope = slope;
+          ph7V = calV686 - 0.14f * slope;
+          prefs.putFloat("ph7v", ph7V);
+          prefs.putFloat("slope", phSlope);
+          Serial.printf("[KAL] TERSIMPAN. PH7_V=%.4f V | PH_SLOPE=%.4f V/pH\n", ph7V, phSlope);
+        }
+      }
+    } else if (c == 'r') {
+      prefs.remove("ph7v");
+      prefs.remove("slope");
+      ph7V = PH7_V_DEF; phSlope = PH_SLOPE_DEF;
+      calV686 = NAN; calV400 = NAN;
+      Serial.println(F("[KAL] kembali ke nilai awal"));
+    } else if (c == 'p') {
+      cetakNilai();
+    } else {
+      bantuanKalibrasi();
+    }
+  }
 }
 
 // Status mutu (Tabel 3.4): 0 = baik, 1 = perhatian, 2 = tidak layak
@@ -109,6 +189,13 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n=== SWQMS PENGIRIM FINAL ===");
+
+  prefs.begin("swqms", false);
+  ph7V    = prefs.getFloat("ph7v", PH7_V_DEF);
+  phSlope = prefs.getFloat("slope", PH_SLOPE_DEF);
+  Serial.printf("[KAL] PH7_V=%.4f V | PH_SLOPE=%.4f V/pH%s\n", ph7V, phSlope,
+                prefs.isKey("ph7v") ? " (hasil kalibrasi)" : " (nilai awal, belum dikalibrasi)");
+  bantuanKalibrasi();
 
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_PH, ADC_11db);
@@ -140,6 +227,7 @@ void setup() {
 }
 
 void loop() {
+  handleSerial();
   unsigned long now = millis();
   if (now - lastSample < 1000) return;
   float dt = (now - lastSample) / 1000.0f;

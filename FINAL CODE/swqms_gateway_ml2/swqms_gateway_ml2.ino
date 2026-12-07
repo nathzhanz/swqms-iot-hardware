@@ -9,7 +9,7 @@
 // ===================== WIFI & THINGSPEAK =====================
 // ISI 3 BARIS INI (tanda kutip jangan dihapus). Jangan upload file ini ke GitHub atau kirim ke orang lain setelah diisi.
 #define WIFI_SSID    "iPhone"
-#define WIFI_PASS    "nathanielza"
+#define WIFI_PASS    "Nathanielzas"
 #define TS_WRITE_KEY "CIYMVVFJEOIIAY3B"
 
 // ===================== PIN LORA =====================
